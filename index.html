@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <title>Chaos City: More Cars & Explosions</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #111; font-family: 'Arial Black', sans-serif; cursor: crosshair; }
+        #ui { 
+            position: absolute; top: 10px; left: 10px; color: white; 
+            background: rgba(0,0,0,0.85); padding: 15px; border-radius: 10px; 
+            border: 2px solid #f1c40f; pointer-events: none; z-index: 10;
+        }
+        #hp-bar { width: 200px; height: 15px; background: #c0392b; border: 2px solid #fff; margin: 5px 0; }
+        #hp-inner { height: 100%; background: #2ecc71; width: 100%; transition: 0.2s; }
+        #stars { color: #f1c40f; font-size: 28px; text-shadow: 2px 2px #000; letter-spacing: 5px; }
+        #shop {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            background: rgba(0,0,0,0.95); color: gold; padding: 30px; border: 3px solid #f1c40f;
+            display: none; z-index: 110; border-radius: 20px; text-align: center;
+        }
+        #wasted { 
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #ff0000; font-size: 80px; font-weight: bold; display: none; z-index: 100;
+            text-align: center; background: rgba(0,0,0,0.85); width: 100%; padding: 20px;
+        }
+    </style>
+</head>
+<body>
+    <div id="wasted">PATLAMADA YOK OLDUN!<br><small style="font-size:20px; color:white;">Yeniden Başlamak İçin Tıkla</small></div>
+    <div id="shop">
+        <h2>KARABORSA MARKET</h2>
+        <p>[1] Can Tazele - $100</p>
+        <p>[2] Araç Tamiri - $200</p>
+        <p>[3] Süper Zırh Delici - $500</p>
+        <small>Kapatmak için 'B'ye basın</small>
+    </div>
+    <div id="ui">
+        Cüzdan: $<span id="money">0</span> | Leş: <span id="kills">0</span>
+        <div id="stars">☆☆☆☆☆</div>
+        <div id="hp-bar"><div id="hp-inner"></div></div>
+        <div style="color:#3498db; font-size:14px;">Silah: <span id="wpn-name">Tabanca</span> [1-2-3-4]</div>
+    </div>
+    <canvas id="gameCanvas"></canvas>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+
+let money = 0, totalKills = 0, dmgMult = 1;
+let gameOver = false, shopOpen = false, currentWpn = 'pistol';
+let lastFire = 0;
+
+const weapons = {
+    pistol: { name: 'Tabanca', rate: 400, speed: 12, scatter: 0, count: 1 },
+    mg: { name: 'Makineli', rate: 100, speed: 15, scatter: 0.1, count: 1 },
+    shotgun: { name: 'Shotgun', rate: 800, speed: 10, scatter: 0.4, count: 6 },
+    rpg: { name: 'RPG', rate: 1500, speed: 8, scatter: 0, count: 1, exp: true }
+};
+
+let player = { x: 5000, y: 5000, size: 15, speed: 5, hp: 100, inCar: null };
+let bullets = [], enemies = [], npcs = [], buildings = [], cars = [], particles = [], bloodPools = [], loot = [], chunks = new Set();
+const keys = {};
+
+function checkWall(nx, ny, sz) {
+    for (let b of buildings) if (nx+sz > b.x && nx-sz < b.x+b.w && ny+sz > b.y && ny-sz < b.y+b.h) return true;
+    return false;
+}
+
+function createDeathEffect(x, y, type) {
+    let radius = (type === 'tank' || type === 'heli') ? 200 : 130;
+    let maxDmg = (type === 'tank') ? 90 : 60;
+
+    if (type !== 'human') {
+        [player, ...npcs, ...enemies].forEach(obj => {
+            let dist = Math.hypot(obj.x - x, obj.y - y);
+            if (dist < radius) {
+                let falloff = 1 - (dist / radius);
+                let dmg = maxDmg * falloff;
+                if (obj === player) player.hp -= dmg; else obj.hp -= dmg;
+            }
+        });
+        cars.forEach(c => { if (!c.dead && Math.hypot(c.x - x, c.y - y) < radius) c.hp -= maxDmg; });
+    }
+
+    if (type === 'human') {
+        for(let i=0; i<10; i++) particles.push({ x, y, vx:(Math.random()-0.5)*5, vy:(Math.random()-0.5)*5, life:25, size:Math.random()*4, color: '#900' });
+        bloodPools.push({ x, y, size: 10+Math.random()*10 });
+    } else {
+        for(let i=0; i<50; i++) {
+            particles.push({ x, y, vx:(Math.random()-0.5)*20, vy:(Math.random()-0.5)*20, life:40, size:Math.random()*15, color: Math.random()>0.3?'#ff4500':'#ffae42' });
+            particles.push({ x, y, vx:(Math.random()-0.5)*7, vy:(Math.random()-0.5)*7, life:60, size:Math.random()*10, color: '#333' });
+        }
+    }
+}
+
+function spawnLoot(x, y) { loot.push({ x, y, val: Math.floor(Math.random() * 81) + 20 }); }
+
+function buildWorld(px, py) {
+    const sz = 1200; const cx = Math.floor(px/sz), cy = Math.floor(py/sz);
+    for(let x=cx-1; x<=cx+1; x++) {
+        for(let y=cy-1; y<=cy+1; y++) {
+            const k = `${x},${y}`;
+            if(!chunks.has(k)) {
+                chunks.add(k); const sx = x*sz, sy = y*sz;
+                if(Math.random() > 0.4) buildings.push({ x: sx+300, y: sy+300, w: 350, h: 350 });
+                for(let i=0; i<6; i++) {
+                    npcs.push({ x: sx+Math.random()*sz, y: sy+Math.random()*sz, size: 13, vx: (Math.random()-0.5)*2, vy: (Math.random()-0.5)*2, hp: 20, timer: Math.random()*100 });
+                }
+                // --- ARABA ÇIKMA İHTİMALİ ARTIRILDI (%60) ---
+                if(Math.random() > 0.4) {
+                    cars.push({ x: sx+Math.random()*sz, y: sy+Math.random()*sz, w: 90, h: 45, hp: 100, speed:0, angle:Math.random()*Math.PI*2, dead:false });
+                }
+                if(Math.random() > 0.5) { // Ekstra araba şansı
+                     cars.push({ x: sx+Math.random()*sz, y: sy+Math.random()*sz, w: 90, h: 45, hp: 100, speed:0, angle:Math.random()*Math.PI*2, dead:false });
+                }
+            }
+        }
+    }
+}
+
+window.onkeydown = e => {
+    keys[e.code] = true;
+    if(e.code === 'KeyB') { shopOpen = !shopOpen; document.getElementById('shop').style.display = shopOpen ? 'block' : 'none'; }
+    if(shopOpen) {
+        if(e.key === '1' && money >= 100) { player.hp = 100; money -= 100; }
+        if(e.key === '2' && money >= 200 && player.inCar) { player.inCar.hp = 100; money -= 200; }
+        if(e.key === '3' && money >= 500) { dmgMult = 2; money -= 500; }
+    }
+    if(e.code === 'Digit1') currentWpn = 'pistol'; if(e.code === 'Digit2') currentWpn = 'mg';
+    if(e.code === 'Digit3') currentWpn = 'shotgun'; if(e.code === 'Digit4') currentWpn = 'rpg';
+};
+window.onkeyup = e => keys[e.code] = false;
+
+window.onmousedown = e => {
+    if(gameOver || shopOpen || player.inCar || Date.now() - lastFire < weapons[currentWpn].rate) return;
+    const ang = Math.atan2(e.clientY - canvas.height/2, e.clientX - canvas.width/2);
+    const w = weapons[currentWpn];
+    for(let i=0; i<w.count; i++) {
+        bullets.push({ x: player.x, y: player.y, vx: Math.cos(ang + (Math.random()-0.5)*w.scatter)*w.speed, vy: Math.sin(ang + (Math.random()-0.5)*w.scatter)*w.speed, owner: 'player', exp: w.exp });
+    }
+    lastFire = Date.now();
+};
+
+function update() {
+    if(gameOver || shopOpen) return;
+    buildWorld(player.x, player.y);
+
+    let mx = 0, my = 0;
+    if(keys['KeyW']) my -= 1; if(keys['KeyS']) my += 1;
+    if(keys['KeyA']) mx -= 1; if(keys['KeyD']) mx += 1;
+
+    if(player.inCar) {
+        let c = player.inCar;
+        if(my < 0) c.speed = Math.min(14, c.speed + 0.35); else if(my > 0) c.speed = Math.max(-5, c.speed - 0.25); else c.speed *= 0.98;
+        if(mx < 0) c.angle -= 0.08; if(mx > 0) c.angle += 0.08;
+        let nx = c.x + Math.cos(c.angle)*c.speed, ny = c.y + Math.sin(c.angle)*c.speed;
+        if(!checkWall(nx, ny, 35)) { c.x = nx; c.y = ny; } else { c.speed *= -0.5; c.hp -= 5; }
+        player.x = c.x; player.y = c.y;
+        [...npcs, ...enemies].forEach(t => { if(Math.hypot(c.x-t.x, c.y-t.y) < 50 && Math.abs(c.speed) > 6) t.hp = 0; });
+        if(c.hp <= 0 && !c.dead) { c.dead = true; createDeathEffect(c.x, c.y, 'vehicle'); player.inCar = null; }
+    } else {
+        let nx = player.x + mx*player.speed, ny = player.y + my*player.speed;
+        if(!checkWall(nx, player.y, player.size)) player.x = nx;
+        if(!checkWall(player.x, ny, player.size)) player.y = ny;
+    }
+
+    if(keys['KeyF']) {
+        if(player.inCar) player.inCar = null;
+        else cars.forEach(c => { if(!c.dead && Math.hypot(player.x-c.x, player.y-c.y) < 80) player.inCar = c; });
+        keys['KeyF'] = false;
+    }
+
+    npcs.forEach(n => {
+        n.timer--; if(n.timer <= 0) { n.vx = (Math.random()-0.5)*2; n.vy = (Math.random()-0.5)*2; n.timer = 50 + Math.random()*150; }
+        let nx = n.x + n.vx, ny = n.y + n.vy;
+        if(!checkWall(nx, ny, n.size)) { n.x = nx; n.y = ny; } else n.timer = 0;
+    });
+
+    let stars = 0;
+    if(totalKills >= 2) stars = Math.min(5, 1 + Math.floor((totalKills - 2) / 5));
+
+    if(stars > 0 && enemies.length < stars * 3) {
+        let type = 'police';
+        if(stars == 3) type = 'swat';
+        if(stars == 4) type = Math.random() > 0.5 ? 'soldier' : 'heli';
+        if(stars == 5) type = Math.random() > 0.7 ? 'tank' : (Math.random() > 0.4 ? 'soldier' : 'heli');
+        enemies.push({ x: player.x+(Math.random()-0.5)*1600, y: player.y+(Math.random()-0.5)*1600, type, size: type==='tank'?50:(type==='heli'?45:18), hp: type==='tank'?600:(type==='heli'?250:50), speed: type==='tank'?1.5:3, lastShot: 0 });
+    }
+
+    enemies.forEach(en => {
+        let ang = Math.atan2(player.y-en.y, player.x-en.x), dist = Math.hypot(player.x-en.x, player.y-en.y);
+        if(en.type !== 'heli' && dist > (en.type==='tank'?350:200)) {
+            let nx = en.x + Math.cos(ang)*en.speed, ny = en.y + Math.sin(ang)*en.speed;
+            if(!checkWall(nx, ny, en.size)) { en.x = nx; en.y = ny; }
+        } else if(en.type === 'heli') { en.x += Math.cos(ang)*en.speed; en.y += Math.sin(ang)*en.speed; }
+
+        let rate = en.type==='swat'?450:(en.type==='soldier'?350:(en.type==='heli'?150:(en.type==='tank'?2000:1500)));
+        if(dist < 600 && Date.now() - en.lastShot > rate) {
+            let dmg = en.type==='police'?5:(en.type==='tank'?35:10);
+            bullets.push({ x: en.x, y: en.y, vx: Math.cos(ang)*9, vy: Math.sin(ang)*9, owner: 'enemy', dmg: dmg });
+            en.lastShot = Date.now();
+        }
+    });
+
+    for(let i=bullets.length-1; i>=0; i--) {
+        let b = bullets[i]; b.x += b.vx; b.y += b.vy;
+        if(checkWall(b.x, b.y, 5)) { if(b.exp) createDeathEffect(b.x, b.y, 'vehicle'); bullets.splice(i, 1); continue; }
+        
+        cars.forEach(c => {
+            if(!c.dead && Math.hypot(b.x-c.x, b.y-c.y) < 45) {
+                c.hp -= (b.owner === 'player' ? 15 * dmgMult : 5);
+                if(b.exp) createDeathEffect(b.x, b.y, 'vehicle');
+                bullets.splice(i, 1);
+                if(c.hp <= 0) { c.dead=true; createDeathEffect(c.x, c.y, 'vehicle'); }
+            }
+        });
+
+        if(b.owner === 'player') {
+            [...npcs, ...enemies].forEach(t => {
+                if(Math.hypot(b.x-t.x, b.y-t.y) < t.size + 10) { 
+                    t.hp -= 25 * dmgMult; 
+                    if(b.exp) createDeathEffect(b.x, b.y, 'vehicle');
+                    bullets.splice(i, 1); 
+                }
+            });
+        } else if(Math.hypot(b.x-player.x, b.y-player.y) < player.size) { player.hp -= (b.dmg || 5); bullets.splice(i, 1); }
+    }
+
+    npcs = npcs.filter(n => { if(n.hp<=0){ createDeathEffect(n.x, n.y, 'human'); spawnLoot(n.x,n.y); totalKills++; return false;} return true; });
+    enemies = enemies.filter(e => { if(e.hp<=0){ createDeathEffect(e.x, e.y, (e.type==='tank'||e.type==='heli')?e.type:'human'); spawnLoot(e.x,e.y); totalKills++; return false;} return true; });
+    loot = loot.filter(l => { if(Math.hypot(player.x-l.x, player.y-l.y) < 40) { money += l.val; return false; } return true; });
+    particles.forEach((p, i) => { p.life--; p.x+=p.vx; p.y+=p.vy; if(p.life<=0) particles.splice(i,1); });
+
+    if(player.hp <= 0) { gameOver = true; document.getElementById('wasted').style.display = 'block'; }
+    document.getElementById('money').innerText = money;
+    document.getElementById('kills').innerText = totalKills;
+    document.getElementById('hp-inner').style.width = Math.max(0, player.hp) + "%";
+    document.getElementById('stars').innerText = "★".repeat(stars) + "☆".repeat(5-stars);
+}
+
+function draw() {
+    ctx.fillStyle = '#222'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.save(); ctx.translate(-player.x + canvas.width/2, -player.y + canvas.height/2);
+    bloodPools.forEach(b => { ctx.fillStyle = 'rgba(139,0,0,0.5)'; ctx.beginPath(); ctx.arc(b.x, b.y, b.size, 0, 7); ctx.fill(); });
+    buildings.forEach(b => { ctx.fillStyle = '#1e272e'; ctx.fillRect(b.x, b.y, b.w, b.h); });
+    loot.forEach(l => { ctx.fillStyle = '#f1c40f'; ctx.beginPath(); ctx.arc(l.x, l.y, 8, 0, 7); ctx.fill(); });
+    cars.forEach(c => {
+        ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.angle);
+        ctx.fillStyle = c.dead ? '#111' : 'orange'; ctx.fillRect(-45, -22, 90, 45);
+        ctx.restore();
+    });
+    npcs.forEach(n => { ctx.fillStyle = '#1abc9c'; ctx.beginPath(); ctx.arc(n.x, n.y, n.size, 0, 7); ctx.fill(); });
+    enemies.forEach(en => { 
+        if(en.type === 'tank') {
+            ctx.fillStyle = '#4b5320'; ctx.fillRect(en.x-40, en.y-30, 80, 60);
+            ctx.fillStyle = '#3d4419'; ctx.fillRect(en.x, en.y-5, 50, 10);
+        } else {
+            ctx.fillStyle = en.type==='heli'?'#555':(en.type==='soldier'?'#2ecc71':(en.type==='swat'?'#000':'#2980b9'));
+            ctx.beginPath(); ctx.arc(en.x, en.y, en.size, 0, 7); ctx.fill(); 
+        }
+    });
+    bullets.forEach(b => { ctx.fillStyle = b.owner==='player'?'#f1c40f':'#e74c3c'; ctx.beginPath(); ctx.arc(b.x, b.y, b.dmg>20?8:4, 0, 7); ctx.fill(); });
+    particles.forEach(p => { ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, 7); ctx.fill(); });
+    if(!player.inCar) { ctx.fillStyle = '#3498db'; ctx.beginPath(); ctx.arc(player.x, player.y, player.size, 0, 7); ctx.fill(); }
+    ctx.restore();
+    requestAnimationFrame(draw);
+}
+
+canvas.onclick = () => { if(gameOver) location.reload(); };
+setInterval(update, 1000/60);
+draw();
+</script>
+</body>
+</html>
